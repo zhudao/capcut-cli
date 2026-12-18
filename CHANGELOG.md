@@ -4,6 +4,16 @@ All notable changes to capcut-cli are documented here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.39.2] - 2026-12-17
+
+All three fixes were reported, reproduced and written by [@adityabhatkar23](https://github.com/adityabhatkar23).
+
+### Fixed
+
+- `prune` and `remove` no longer empty captions that use a CapCut 8.9+ caption template: text referenced by a surviving template is kept (#201, #202).
+- `duplicate` gives a CapCut 8.9+ template caption its own text, so editing either caption leaves the other unchanged (#203, #204).
+- `texts -H` and `segments -H` round timestamps across minute and hour boundaries, so `59.999` seconds displays as `1:00` and `3599.999` as `1:00:00` (#199, #200).
+
 ## [0.39.1] - 2026-12-05
 
 - Fix saves refused with `refused [file-metadata]` on macOS 26 when CapCut tags its drafts with `com.apple.provenance`: kernel-managed attributes (`com.apple.provenance`, `com.apple.macl`, `com.apple.rootless`) are left to macOS, every other attribute is still copied and verified (#194).

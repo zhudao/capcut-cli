@@ -20,8 +20,15 @@ import { basename, dirname, resolve } from "node:path";
 import { readJsonObjectFile, readTextIfPresent, stripBom } from "./bom.js";
 import { hexToRgb01, solidFill, uuidHex } from "./decorators.js";
 import { detectEncryption } from "./decrypt.js";
-import type { Draft, Segment, Timerange, Track } from "./draft.js";
-import { findMaterialGlobal, findSegment, loadedDraftProjectDir, makeTrack, writeAtomic } from "./draft.js";
+import type { Draft, MaterialText, Segment, Timerange, Track } from "./draft.js";
+import {
+  findMaterial,
+  findMaterialGlobal,
+  findSegment,
+  loadedDraftProjectDir,
+  makeTrack,
+  writeAtomic,
+} from "./draft.js";
 import { findEnum, type Namespace } from "./enums.js";
 import { PHOTO_META_DURATION_US, registerMediumInSidecar } from "./materials-register.js";
 import { requireSegment } from "./segment-lookup.js";
@@ -2269,12 +2276,8 @@ export function cutProject(draft: Draft, opts: CutOptions): { kept: number; remo
 // --- Remove (single segment) ---
 
 /**
- * Orphan-material GC shared by `prune` and `remove`: drop every material entry
- * that no surviving segment references via material_id or extra_material_refs
- * (the latter is what keeps masks/effects/animations/fades from being wrongly
- * deleted). Entries without a string id are kept (can't prove they're
- * orphaned). Behavior-identical extraction of the original cmdPrune loop; the
- * caller decides whether a nonzero `removed` warrants a save.
+ * `prune` and `remove` keep surviving segments' primary materials, companions,
+ * and text referenced through live caption templates.
  */
 export function pruneOrphanMaterials(draft: Draft): {
   removed: number;
@@ -2287,15 +2290,31 @@ export function pruneOrphanMaterials(draft: Draft): {
       for (const ref of seg.extra_material_refs ?? []) referenced.add(ref);
     }
   }
+
+  // CapCut 8.9+ templates can reference several texts. These IDs only refer to materials.texts.
+  const nestedTextIds = new Set<string>();
+  const templates = draft.materials.text_templates;
+  if (Array.isArray(templates)) {
+    for (const template of templates) {
+      if (typeof template?.id !== "string" || !referenced.has(template.id)) continue;
+      const resources = template.text_info_resources;
+      if (!Array.isArray(resources)) continue;
+      for (const resource of resources) {
+        const id = resource?.text_material_id;
+        if (typeof id === "string" && id) nestedTextIds.add(id);
+      }
+    }
+  }
+
   const byType: Record<string, { removed: number; kept: number }> = {};
   let removedTotal = 0;
   for (const [type, arr] of Object.entries(draft.materials)) {
     if (!Array.isArray(arr)) continue;
     const before = arr.length;
     const kept = arr.filter((m) => {
-      const id = (m as { id?: unknown }).id;
+      const id = m?.id;
       // Keep anything without a string id (can't prove it's orphaned) or that is referenced.
-      return typeof id !== "string" || referenced.has(id);
+      return typeof id !== "string" || referenced.has(id) || (type === "texts" && nestedTextIds.has(id));
     });
     const removed = before - kept.length;
     if (removed > 0) (draft.materials as Record<string, unknown[]>)[type] = kept;
@@ -2703,6 +2722,31 @@ export function duplicateSegment(
   draft.materials[primary.type].push(primaryClone);
   newSeg.material_id = primaryClone.id as string;
   clonedMaterials.push({ type: primary.type, id: primaryClone.id as string, source_id: sourceSeg.material_id });
+
+  // CapCut 8.9+ caption templates store editable text in separate materials.
+  if (primary.type === "text_templates" && Array.isArray(primaryClone.text_info_resources)) {
+    const texts = draft.materials.texts;
+    const copies = new Map<string, MaterialText>();
+    for (const resource of primaryClone.text_info_resources) {
+      const id = resource?.text_material_id;
+      if (typeof id !== "string") continue;
+      let copy = copies.get(id);
+      if (!copy) {
+        const text = Array.isArray(texts) && findMaterial(texts, id);
+        if (!text) {
+          delete resource.text_material_id;
+          continue;
+        }
+        copy = structuredClone(text);
+        copy.id = uuid();
+        copies.set(id, copy);
+        clonedMaterials.push({ type: "texts", id: copy.id, source_id: id });
+      }
+      resource.text_material_id = copy.id;
+    }
+    // Appending during lookup would invalidate findMaterial's index for every copy.
+    for (const copy of copies.values()) texts.push(copy);
+  }
 
   // Per-segment companions referenced via extra_material_refs (speed,
   // placeholder_info, sound_channel_mapping, vocal_separation, canvas,
