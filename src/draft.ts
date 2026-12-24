@@ -680,7 +680,7 @@ export function writeAtomic(path: string, content: string): void {
 export function extractText(content: string): string {
   try {
     const parsed = JSON.parse(content);
-    if (parsed.text) return parsed.text;
+    if (typeof parsed.text === "string") return parsed.text;
   } catch {
     return content
       .replace(/<[^>]*>/g, "")
@@ -778,6 +778,29 @@ export function findMaterial<T extends { id: string }>(arr: T[], id: string): T 
   for (const m of arr) if (!index.has(m.id)) index.set(m.id, m); // first id wins, as find() did
   materialIndex.set(arr, { length: arr.length, index });
   return found;
+}
+
+export function resolveSegmentTextMaterial(
+  draft: Draft,
+  seg: Segment,
+): { material: MaterialText; viaTemplate: boolean } | null {
+  const { texts, text_templates: templates } = draft.materials;
+  if (!Array.isArray(texts)) return null;
+  const direct = findMaterial(texts, seg.material_id);
+  if (direct) return { material: direct, viaTemplate: false };
+
+  // CapCut 8.9+ caption templates point to the editable text via text_info_resources.
+  if (!Array.isArray(templates)) return null;
+  const template = findMaterial(templates as Array<{ id: string; text_info_resources?: unknown }>, seg.material_id);
+  const resources = template?.text_info_resources;
+  if (!Array.isArray(resources)) return null;
+  for (const resource of resources) {
+    const textMaterialId = resource?.text_material_id;
+    if (typeof textMaterialId !== "string") continue;
+    const nested = findMaterial(texts, textMaterialId);
+    if (nested) return { material: nested, viaTemplate: true };
+  }
+  return null;
 }
 
 export function getTracksByType(draft: Draft, type: string): Track[] {
