@@ -1686,6 +1686,27 @@ function die(msg: string): never {
   throw new CliError(msg);
 }
 
+/** Ends the command with an exit code; caught where main() is called. */
+class CliExit extends Error {
+  constructor(readonly code: number) {
+    super(`exit ${code}`);
+    this.name = "CliExit";
+  }
+}
+
+/** Use instead of process.exit(), which drops output that a pipe has not taken yet (#205). */
+function exit(code: number): never {
+  throw new CliExit(code);
+}
+
+/** Resolves once everything written to `stream` is out, or its reader is gone. */
+function flushed(stream: NodeJS.WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    stream.once("error", () => resolve());
+    stream.write("", () => resolve());
+  });
+}
+
 /**
  * Draft store for the commands that create a draft. Exits with guidance rather
  * than guessing a path, since a draft outside the editor's store opens as
@@ -2306,7 +2327,7 @@ async function cmdExportTimeline(draft: Draft, flags: Flags): Promise<void> {
   const { doc, stats } = draftToOtio(draft, { captions });
   const serialized = `${JSON.stringify(doc, null, 2)}\n`;
   if (flags.out) {
-    writeFileSync(flags.out, serialized, "utf-8");
+    if (!isDryRun()) writeFileSync(flags.out, serialized, "utf-8");
     out(
       {
         ok: true,
@@ -2452,7 +2473,7 @@ async function cmdImportTimeline(positional: string[], flags: Flags): Promise<vo
       seed: resolved.seed,
     });
     template = created.template;
-    ({ draft, filePath } = loadDraft(created.filePath));
+    ({ draft, filePath } = isDryRun() ? created : loadDraft(created.filePath));
     draftPath = created.draftPath;
     // Display name from the timeline, fps from the document's rate, so a
     // re-export converts at the same frame rate.
@@ -2620,7 +2641,7 @@ async function cmdExportAss(draft: Draft, flags: Flags): Promise<void> {
     events,
   });
   if (flags.out) {
-    writeFileSync(flags.out, rendered, "utf-8");
+    if (!isDryRun()) writeFileSync(flags.out, rendered, "utf-8");
     out(
       { ok: true, out: flags.out, events: events.length, styles: styles.length || 1, karaoke: Boolean(flags.karaoke) },
       flags,
@@ -2776,7 +2797,7 @@ async function cmdAddAudio(draft: Draft, filePath: string, positional: string[],
 
 async function cmdTts(draft: Draft, filePath: string, positional: string[], flags: Flags): Promise<void> {
   const { normalizeSpeech } = await import("./number-speech.js");
-  const { collisionSafeOutPath, synthesizeSpeech } = await import("./tts.js");
+  const { buildTtsArgv, collisionSafeOutPath, synthesizeSpeech } = await import("./tts.js");
   const { addAudio } = await import("./factory.js");
   const { probeMedia } = await import("./probe.js");
   if (flags.text !== undefined && flags.textFile !== undefined) {
@@ -2837,11 +2858,38 @@ async function cmdTts(draft: Draft, filePath: string, positional: string[], flag
   // fetch path) so its copyAssetDeduped becomes a no-op on the same file.
   const assetsDir = path.resolve(draftProjectDir(filePath), "assets", "audio");
   const outPath = collisionSafeOutPath(assetsDir);
+  const noDuration =
+    "The synthesized audio's duration could not be probed. Pass duration explicitly or install ffprobe.";
+  if (isDryRun()) {
+    // The engine is not run, so what only its audio can tell (size, probe, an omitted duration) is null.
+    const { delivery } = buildTtsArgv(flags.ttsCmd, spokenText, outPath);
+    const planned = durationStr ? parseTimeInput(durationStr) : null;
+    if (planned === null ? flags.noProbe : planned <= 0) die(noDuration);
+    saveDraft(filePath, draft); // writes nothing: previews the version warning
+    out(
+      {
+        ok: true,
+        executed: false,
+        path: outPath,
+        bytes: null,
+        text_chars: text.length,
+        text_delivery: delivery,
+        spoken_text: spokenText,
+        start_us: start,
+        duration_us: planned,
+        duration_source: planned === null ? null : "argument",
+        media_probe: null,
+        ...(lexicon ? { lexicon } : {}),
+      },
+      flags,
+    );
+    return;
+  }
   const synthesis = synthesizeSpeech(spokenText, flags.ttsCmd, outPath);
   const media = flags.noProbe ? null : probeMedia(outPath, flags.ffprobeCmd);
   const duration = durationStr ? parseTimeInput(durationStr) : media?.durationUs;
   if (!duration || duration <= 0) {
-    die("The synthesized audio's duration could not be probed. Pass duration explicitly or install ffprobe.");
+    die(noDuration);
   }
   if (durationStr && media?.durationUs && duration > media.durationUs + 10_000) {
     die(`Requested duration ${duration}us exceeds synthesized duration ${media.durationUs}us.`);
@@ -3655,7 +3703,7 @@ async function cmdCut(draft: Draft, _filePath: string, positional: string[], fla
   const result = cutProject(draft, opts);
   // Write to new file (not in-place)
   const indent = 0;
-  writeFileSync(flags.out, JSON.stringify(draft, null, indent), "utf-8");
+  if (!isDryRun()) writeFileSync(flags.out, JSON.stringify(draft, null, indent), "utf-8");
   out({ ok: true, kept: result.kept, removed: result.removed, duration_us: end - start, out: flags.out }, flags);
 }
 
@@ -4580,7 +4628,7 @@ async function cmdDecrypt(positional: string[], flags: Flags): Promise<void> {
   } else {
     out(report, flags);
   }
-  if (report.encrypted) process.exit(2);
+  if (report.encrypted) exit(2);
 }
 
 async function cmdServe(flags: Flags): Promise<void> {
@@ -4614,6 +4662,7 @@ interface BatchOp {
   start?: string;
   duration?: string;
   track?: string;
+  from?: string;
 }
 
 function execBatchOp(draft: Draft, filePath: string, op: BatchOp, flags: Flags): void {
@@ -4629,7 +4678,7 @@ function execBatchOp(draft: Draft, filePath: string, op: BatchOp, flags: Flags):
       break;
     case "shift-all":
       if (!op.offset) die(`batch shift-all requires offset`);
-      cmdShiftAll(draft, filePath, op.offset, { ...silent, track: op.track }, false);
+      cmdShiftAll(draft, filePath, op.offset, { ...silent, track: op.track, fromTime: op.from }, false);
       break;
     case "speed":
       if (!op.id || op.speed === undefined) die(`batch speed requires id and speed`);
@@ -6084,6 +6133,17 @@ async function cmdConcat(positional: string[], flags: Flags): Promise<void> {
       s.target_timerange = { ...s.target_timerange, start: s.target_timerange.start + offset };
     }
   }
+  // CapCut 8.9+ caption templates reference their texts from the material itself.
+  const templates = b.materials.text_templates;
+  if (Array.isArray(templates)) {
+    for (const template of templates) {
+      if (!Array.isArray(template?.text_info_resources)) continue;
+      for (const resource of template.text_info_resources) {
+        const fresh = matRemap.get(resource?.text_material_id);
+        if (fresh) resource.text_material_id = fresh;
+      }
+    }
+  }
   // 3. Merge B materials into A.
   for (const [type, arr] of Object.entries(b.materials)) {
     if (!Array.isArray(arr)) continue;
@@ -6091,16 +6151,26 @@ async function cmdConcat(positional: string[], flags: Flags): Promise<void> {
     if (Array.isArray(dest)) dest.push(...arr);
     else (a.materials as Record<string, unknown[]>)[type] = [...arr];
   }
-  // 4. Merge B tracks into A: same type+name extends; otherwise appended.
+  // 4. Merge B tracks into A: same type+name extends; otherwise appended. Names repeat (CapCut leaves them empty), so
+  // each A track takes one B track, in layer order: two B tracks on one would overlap.
+  const unmatched = [...a.tracks];
   for (const bt of b.tracks) {
-    const match = a.tracks.find((at) => at.type === bt.type && at.name === bt.name);
-    if (match) match.segments.push(...bt.segments);
-    else a.tracks.push(bt);
+    const index = unmatched.findIndex((at) => at.type === bt.type && at.name === bt.name);
+    const target = index === -1 ? bt : unmatched.splice(index, 1)[0];
+    const targetId = target === bt && a.tracks.some((at) => at.id === bt.id) ? uuid() : target.id;
+    // Segments the CLI wrote name their track in raw_segment_id.
+    for (const s of bt.segments) if (s.raw_segment_id && s.raw_segment_id === bt.id) s.raw_segment_id = targetId;
+    if (target === bt) {
+      bt.id = targetId;
+      a.tracks.push(bt);
+    } else {
+      target.segments.push(...bt.segments);
+    }
   }
   a.duration = offset + (b.duration || 0);
 
   if (flags.out) {
-    writeFileSync(flags.out, JSON.stringify(a, null, 2), "utf-8");
+    if (!isDryRun()) writeFileSync(flags.out, JSON.stringify(a, null, 2), "utf-8");
     out({ ok: true, out: flags.out, duration_us: a.duration, remapped_ids: matRemap.size }, flags);
   } else {
     saveDraft(aFile, a);
@@ -6175,7 +6245,7 @@ async function cmdCompile(positional: string[], flags: Flags): Promise<void> {
   if (!flags.quiet) {
     const seeded = describeTemplate(result.template);
     if (seeded) process.stderr.write(`${seeded}\n`);
-    process.stderr.write(`Compiled: ${result.draft_path}\n`);
+    process.stderr.write(isDryRun() ? "Dry run — nothing was written.\n" : `Compiled: ${result.draft_path}\n`);
   }
 }
 
@@ -6274,7 +6344,7 @@ async function cmdCompileData(specPath: string, flags: Flags): Promise<void> {
         seed,
       });
       results.push({ row: plan.row, ok: true, name: result.name, draft_path: result.draft_path });
-      if (!flags.quiet) process.stderr.write(`Compiled: ${result.draft_path}\n`);
+      if (!flags.quiet && !isDryRun()) process.stderr.write(`Compiled: ${result.draft_path}\n`);
     } catch (e) {
       // Post-pre-flight build failures are the race class (media vanished
       // mid-run). Earlier rows are already on disk — a filesystem build has
@@ -6290,7 +6360,8 @@ async function cmdCompileData(specPath: string, flags: Flags): Promise<void> {
   }
 
   out(results, flags);
-  if (failed > 0) process.exit(1);
+  if (isDryRun() && !flags.quiet) process.stderr.write("Dry run — nothing was written.\n");
+  if (failed > 0) exit(1);
 }
 
 // `render` produces a low-res ffmpeg proxy preview of the timeline. Read-only:
@@ -6593,7 +6664,7 @@ async function main(): Promise<void> {
     const spec = help.command ? commandSpecs().find((candidate) => candidate.name === help.command) : undefined;
     if (spec) console.log(renderCommandHelp(spec));
     else console.log(`${HELP}\n\nGenerated command index:\n${renderCommandIndex(commandSpecs())}`);
-    process.exit(0);
+    exit(0);
   }
 
   const { positional, flags } = parseFlags(raw);
@@ -6615,7 +6686,7 @@ async function main(): Promise<void> {
 
   if (flags.version) {
     console.log(getCliVersion());
-    process.exit(0);
+    exit(0);
   }
   const cmd = positional[0];
 
@@ -6636,7 +6707,7 @@ async function main(): Promise<void> {
         die("Usage: capcut completions <bash|zsh|fish>");
     }
 
-    process.exit(0);
+    exit(0);
   }
 
   const projectPath = positional[1];
@@ -6644,24 +6715,24 @@ async function main(): Promise<void> {
   // `enums` is a pure lookup — no project needed.
   if (cmd === "enums") {
     await cmdEnums(flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `catalogue` is the cross-category search over the same tables — no project needed.
   if (cmd === "catalogue") {
     await cmdCatalogue(positional[1], flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `doctor` inspects the environment, not a draft — no project needed.
   if (cmd === "doctor") {
-    process.exit((await cmdDoctor(flags)) ? 0 : 1);
+    exit((await cmdDoctor(flags)) ? 0 : 1);
   }
 
   // `diagnose` must inspect unreadable/divergent sibling files before loadDraft.
   if (cmd === "diagnose") {
     await cmdDiagnose(projectPath, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `fixture` reads raw (possibly modern-storage) files and writes a redacted bundle — no loadDraft.
@@ -6685,7 +6756,7 @@ async function main(): Promise<void> {
       const check = verifyBundleRedaction(projectPath);
       out(check, flags);
       printCheck(check);
-      process.exit(check.ok ? 0 : 1);
+      exit(check.ok ? 0 : 1);
     }
     if (!projectPath) {
       die(
@@ -6716,43 +6787,43 @@ async function main(): Promise<void> {
       );
     }
     printCheck(check);
-    process.exit(check.ok ? 0 : 1);
+    exit(check.ok ? 0 : 1);
   }
 
   // `register` reads draft_content.json directly — no loadDraft: the draft may
   // be missing exactly the sidecar files sibling discovery would look at.
   if (cmd === "register") {
-    process.exit(await cmdRegister(projectPath, flags));
+    exit(await cmdRegister(projectPath, flags));
   }
 
   // `rename` moves the draft folder and rewrites its registration metadata —
   // no loadDraft: the timeline files are exactly what rename must never touch.
   if (cmd === "rename") {
-    process.exit(await cmdRename(positional, flags));
+    exit(await cmdRename(positional, flags));
   }
 
   // `sync-timelines` must see drifted/unreadable siblings itself — loadDraft would
   // pick template-2.tmp as canonical on modern storage, the opposite of the repair.
   if (cmd === "sync-timelines") {
-    process.exit(cmdSyncTimelines(projectPath, flags));
+    exit(cmdSyncTimelines(projectPath, flags));
   }
 
   // `restore` copies a backup/snapshot back over the draft — no loadDraft/parse needed.
   if (cmd === "restore") {
     await cmdRestore(projectPath, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `describe` emits the tool spec — no project needed.
   if (cmd === "describe") {
     cmdDescribe(flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `projects` scans the disk for draft folders — no single project needed.
   if (cmd === "projects") {
     await cmdProjects(positional, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `harvest-enums --sync` sweeps every draft in the library and `--add`
@@ -6765,47 +6836,47 @@ async function main(): Promise<void> {
     } else {
       await cmdHarvestEnumsAdd(positional, flags);
     }
-    process.exit(0);
+    exit(0);
   }
 
   // `diff` reads two drafts; `concat` reads two and writes one — handled directly.
   if (cmd === "diff") {
     cmdDiff(positional, flags);
-    process.exit(0);
+    exit(0);
   }
   if (cmd === "concat") {
     await cmdConcat(positional, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `config` just reports the resolved .capcutrc — no project needed.
   if (cmd === "config") {
     cmdConfig(flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `serve` reads jobs from stdin/queue file — no project needed.
   if (cmd === "serve") {
     await cmdServe(flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `decrypt` operates on a raw file (which may be unparseable) — skip loadDraft.
   if (cmd === "decrypt") {
     await cmdDecrypt(positional, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `export` iterates a directory of drafts — projectPath is the directory itself, not a single draft.
   if (cmd === "export") {
     await cmdExport(positional, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `templates` list all available templates
   if (cmd === "templates") {
     cmdTemplates(flags);
-    process.exit(0);
+    exit(0);
   }
 
   // init doesn't need an existing project
@@ -6830,19 +6901,19 @@ async function main(): Promise<void> {
       flags,
     );
     if (!flags.quiet) {
-      process.stderr.write(`Created: ${result.draftPath}\n`);
+      process.stderr.write(isDryRun() ? "Dry run — nothing was written.\n" : `Created: ${result.draftPath}\n`);
       const seeded = describeTemplate(result.template);
       if (seeded) process.stderr.write(`${seeded}\n`);
       if (result.canvas) {
         process.stderr.write(`Canvas: ${result.canvas.width}x${result.canvas.height} (${result.canvas.ratio})\n`);
       }
-      if (result.registered) {
+      if (result.registered && !isDryRun()) {
         process.stderr.write(`Registered in CapCut's project list — restart CapCut to see it.\n`);
-      } else {
+      } else if (!result.registered) {
         process.stderr.write(`Note: could not update root_meta_info.json, so CapCut may not list this draft.\n`);
       }
     }
-    process.exit(0);
+    exit(0);
   }
 
   // `quickstart` creates a draft (like init) and adds one input — projectPath is the name.
@@ -6876,32 +6947,32 @@ async function main(): Promise<void> {
       process.stderr.write("\nNext:\n");
       for (const line of result.open_hint) process.stderr.write(`  ${line}\n`);
     }
-    process.exit(result.ok ? 0 : 2);
+    exit(result.ok ? 0 : 2);
   }
 
   // `compile` builds a brand-new draft from a declarative spec — no existing project.
   if (cmd === "compile") {
     await cmdCompile(positional, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `import-timeline` reads an .otio file (not a draft) and builds a new draft
   // (--out) or appends onto an existing one (--into) — handled directly.
   if (cmd === "import-timeline") {
     await cmdImportTimeline(positional, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `detect-scenes` analyzes a raw video file for cut points — no draft needed.
   if (cmd === "detect-scenes") {
     await cmdDetectScenes(positional, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `detect-silence` analyzes a raw media file for silence spans — no draft needed.
   if (cmd === "detect-silence") {
     await cmdDetectSilence(positional, flags);
-    process.exit(0);
+    exit(0);
   }
 
   // `detect-retakes --srt <file>` reads cues from a subtitle file — no draft
@@ -6909,7 +6980,7 @@ async function main(): Promise<void> {
   if (cmd === "detect-retakes" && flags.srt !== undefined) {
     if (projectPath) die(`--srt reads cues from the file; drop the <project> argument. Usage: ${DETECT_RETAKES_USAGE}`);
     await cmdDetectRetakes(null, flags);
-    process.exit(0);
+    exit(0);
   }
 
   if (!projectPath) die("Missing project path. Run 'capcut --help' for usage.");
@@ -6947,7 +7018,7 @@ async function main(): Promise<void> {
       break;
     case "lint": {
       const { exitCode } = await cmdLint(draft, filePath, flags);
-      process.exit(exitCode);
+      exit(exitCode);
       break;
     }
     case "tracks":
@@ -7169,8 +7240,11 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((e) => {
-  const msg = e instanceof Error ? e.message : String(e);
-  process.stderr.write(`${JSON.stringify({ error: msg })}\n`);
-  process.exit(1);
+main().catch(async (e) => {
+  if (!(e instanceof CliExit)) {
+    const msg = e instanceof Error ? e.message : String(e);
+    process.stderr.write(`${JSON.stringify({ error: msg })}\n`);
+  }
+  await Promise.all([flushed(process.stdout), flushed(process.stderr)]);
+  process.exit(e instanceof CliExit ? e.code : 1);
 });
